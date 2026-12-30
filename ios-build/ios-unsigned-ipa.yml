@@ -1,0 +1,119 @@
+# STAGED COPY — move this file to .github/workflows/ios-unsigned-ipa.yml
+# The Muse GitHub App integration cannot write workflow files (403, no
+# `workflows` permission), so this copy lives here for the repo owner to
+# move/rename once in the GitHub web UI (or paste its contents into a new
+# file at .github/workflows/ios-unsigned-ipa.yml on branch ios), then
+# enable Actions on the fork. After that, pushes to `ios` build the IPA.
+#
+# Harbor iPhone port (branch: ios) — unsigned IPA for sideloading.
+#
+# Builds on a GitHub macOS runner with Tauri 2 iOS, no code signing and no
+# Apple credentials in CI. The resulting .ipa is signed/installed by the
+# owner from Windows with Sideloadly or AltStore using a free Apple ID
+# (7-day signing, periodic refresh).
+#
+# Fork note: GitHub disables workflows on new forks until the owner enables
+# Actions in the fork's Actions tab. If a push to `ios` produces no run,
+# enable Actions there once, then push again or use "Run workflow".
+#
+# Phase 0 bring-up: this workflow is expected to surface the first real iOS
+# compile blockers (Rust target-gating, capabilities, scaffold generation).
+# A green run uploads harbor-ios-unsigned-ipa; a red run uploads build logs.
+
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-unsigned:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      # vite build OOMs at Node's default heap in this repo (see AGENTS.md).
+      NODE_OPTIONS: --max-old-space-size=6144
+      # Desktop staging (capstan/Pokemon) is not part of the iOS build.
+      HARBOR_CAPSTAN_OPTIONAL: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 11.9.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          # Matches ci.yml / app-build.yml in this repo.
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust + iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            harbor-core
+            src-tauri
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Surface TS/Vite errors before the expensive Rust/Xcode steps.
+      # Plain "build" script: no capstan/Pokemon desktop staging.
+      - name: Build frontend (check)
+        run: pnpm build 2>&1 | tee frontend-build.log
+
+      - name: Generate iOS scaffold if missing
+        run: |
+          set -o pipefail
+          if [ ! -d src-tauri/gen/apple ]; then
+            pnpm tauri ios init 2>&1 | tee ios-init.log
+          else
+            echo "src-tauri/gen/apple already present"
+          fi
+
+      - name: Build unsigned IPA
+        run: |
+          set -o pipefail
+          pnpm tauri ios build --no-sign --ci 2>&1 | tee ios-build.log
+
+      - name: Collect IPA
+        run: |
+          mkdir -p dist-ios
+          find src-tauri/gen/apple -name '*.ipa' -exec cp {} dist-ios/ \;
+          ls -la dist-ios
+          test -n "$(ls dist-ios/*.ipa 2>/dev/null)" || { echo "No IPA produced"; exit 1; }
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: harbor-ios-unsigned-ipa
+          path: dist-ios/*.ipa
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harbor-ios-build-logs
+          path: |
+            frontend-build.log
+            ios-init.log
+            ios-build.log
+          if-no-files-found: ignore
